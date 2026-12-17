@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "deploy:firebase": "powershell -ExecutionPolicy Bypass -File ./deploy/deploy-frontend-firebase.ps1"
   },
   "dependencies": {
     "leaflet": "^1.9.4",

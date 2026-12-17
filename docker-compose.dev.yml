@@ -42,8 +42,8 @@ services:
         required: false
     environment:
       APP_ENV: development
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      # DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      # DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -76,8 +76,8 @@ services:
         required: false
     environment:
       APP_ENV: development
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      # DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      # DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2

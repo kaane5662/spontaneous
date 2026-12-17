@@ -1,0 +1,59 @@
+name: spontaneous
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server
+    expose:
+      - "6379"
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+
+    env_file:
+      - .env
+
+    environment:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:6379/1
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/2
+      SETTINGS_PATH: /app/settings.json
+      # DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      # DATABASE_SYNC_URL: ${DATABASE_SYNC_URL:?DATABASE_SYNC_URL is required}
+      
+
+    ports:
+      - "8000:8000"
+
+    depends_on:
+      - redis
+
+    command: >
+      sh -c "alembic upgrade head &&
+      exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+
+    env_file:
+      - .env
+
+    environment:
+      REDIS_URL: redis://127.0.0.1:6379/0
+      CELERY_BROKER_URL: redis://127.0.0.1:6379/1
+      CELERY_RESULT_BACKEND: redis://127.0.0.1:6379/2
+      SETTINGS_PATH: /app/settings.json
+      # DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      # DATABASE_SYNC_URL: ${DATABASE_SYNC_URL:?DATABASE_SYNC_URL is required}
+
+    depends_on:
+      - redis
+      - backend
+
+    command: >
+      celery -A app.workers.celery_app worker
+      --concurrency=2 --loglevel=info

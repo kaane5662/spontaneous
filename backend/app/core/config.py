@@ -62,8 +62,14 @@ class EnvSettings(BaseSettings):
     log_level: str = "INFO"
     use_mock_providers: bool = True
 
-    database_url: str = "postgresql+asyncpg://spontaneous:spontaneous@localhost:5432/spontaneous"
-    database_sync_url: str = "postgresql+psycopg://spontaneous:spontaneous@localhost:5432/spontaneous"
+    database_url: str = Field(
+        default="postgresql+asyncpg://spontaneous:spontaneous@localhost:5432/spontaneous",
+        validation_alias="DATABASE_URL",
+    )
+    database_sync_url: str = Field(
+        default="postgresql+psycopg://spontaneous:spontaneous@localhost:5432/spontaneous",
+        validation_alias="DATABASE_SYNC_URL",
+    )
 
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"

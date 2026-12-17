@@ -12,6 +12,10 @@ venv/
 node_modules/
 .next/
 out/
+.firebase/
+frontend/deploy/*
+!frontend/deploy/*.ps1
+!frontend/deploy/*.sh
 dist/
 build/
 .turbo/
@@ -26,3 +30,6 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+deploy/
+*.pdf

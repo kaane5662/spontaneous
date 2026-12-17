@@ -23,3 +23,19 @@
 - `GOOGLE_PLACES_API_KEY`, `GOOGLE_PLACES_CONTENT_PERSISTENCE_ALLOWED`: Google Places API credentials and licensing persistence guard.
 - `OPENAI_API_KEY`: OpenAI API secret.
 - `JWT_SECRET_KEY`: Secret for signing social presence JWT tokens.
+
+## Deploying the Frontend to Firebase Hosting
+
+The frontend supports static export (`NEXT_OUTPUT_EXPORT=true`) to `frontend/out/` via `frontend/firebase.json`:
+
+1. Copy `frontend/.firebaserc.example` to `frontend/.firebaserc` and set your Firebase project ID (or pass `-ProjectId`).
+2. Run the deploy script:
+   - **Windows (PowerShell)**:
+     ```powershell
+     .\frontend\deploy\deploy-frontend-firebase.ps1 -ProjectId "<firebase-project-id>" -ApiUrl "https://api.example.com"
+     ```
+   - **macOS / Linux (Bash)**:
+     ```bash
+     ./frontend/deploy/deploy-frontend-firebase.sh --project "<firebase-project-id>" --api-url "https://api.example.com"
+     ```
+3. Add your Firebase Hosting URL (e.g. `https://<project-id>.web.app`) to `CORS_ORIGINS` on the backend.
