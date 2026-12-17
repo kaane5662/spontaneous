@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Optional
+from typing import Callable, Optional
 
 from app.core.constants import EXCLUDED_GOOGLE_PLACE_TYPES, EXCLUDED_NAME_KEYWORDS
 from app.schemas.place import AIPlaceClassificationOutput, AIQueryStructuredOutput
@@ -26,17 +25,27 @@ class DiscoveredPlaceCandidate:
     raw_types: list[str] = field(default_factory=list)
     persistence_allowed: bool = True
 
-    def compute_content_hash(self) -> str:
-        payload = {
-            "name": self.name,
-            "category": self.category,
-            "editorial_summary": self.editorial_summary,
-            "reviews": self.reviews[:5],
-            "rating": self.rating,
-            "price_level": self.price_level,
-        }
-        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+
+PlacesSearchFn = Callable[[float, float, float, int], list[DiscoveredPlaceCandidate]]
+ParseQueryFn = Callable[[str], AIQueryStructuredOutput]
+ClassifyPlaceFn = Callable[
+    [str, str, Optional[str], list[str], Optional[int], Optional[float]],
+    AIPlaceClassificationOutput,
+]
+
+
+def compute_candidate_hash(candidate: DiscoveredPlaceCandidate) -> str:
+    """Compute a deterministic SHA-256 content hash for idempotent AI classification."""
+    payload = {
+        "name": candidate.name,
+        "category": candidate.category,
+        "editorial_summary": candidate.editorial_summary,
+        "reviews": candidate.reviews[:5],
+        "rating": candidate.rating,
+        "price_level": candidate.price_level,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def is_excluded_place(name: str, raw_types: list[str]) -> bool:
@@ -46,38 +55,3 @@ def is_excluded_place(name: str, raw_types: list[str]) -> bool:
         return True
     lower_name = name.lower()
     return any(keyword in lower_name for keyword in EXCLUDED_NAME_KEYWORDS)
-
-
-class PlacesProvider(ABC):
-    provider_name: str = "base"
-
-    @abstractmethod
-    def nearby_search(
-        self,
-        center_lat: float,
-        center_lon: float,
-        radius_meters: float,
-        max_results: int = 20,
-    ) -> list[DiscoveredPlaceCandidate]:
-        """Fetch up to max_results places and up to 5 reviews per place."""
-        raise NotImplementedError
-
-
-class AIProvider(ABC):
-    @abstractmethod
-    def parse_natural_query(self, query: str) -> AIQueryStructuredOutput:
-        """Transform a natural-language query into structured filters and vibe targets."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def classify_place(
-        self,
-        name: str,
-        category: str,
-        editorial_summary: Optional[str],
-        reviews: list[str],
-        price_level: Optional[int],
-        rating: Optional[float],
-    ) -> AIPlaceClassificationOutput:
-        """Generate a concise description and 12 vibe scores (null when unsupported)."""
-        raise NotImplementedError

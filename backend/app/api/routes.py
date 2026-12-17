@@ -14,7 +14,7 @@ from app.core.constants import STANDARD_CATEGORIES, VIBE_ATTRIBUTES
 from app.core.logging import get_logger
 from app.db.models import GeolocationIndex, Place, UserBlock, UserReport
 from app.db.session import get_async_db
-from app.providers.factory import get_ai_provider
+from app.providers.factory import parse_natural_query
 from app.schemas.place import (
     AIQueryRequest,
     CreateIngestionRequest,
@@ -31,13 +31,20 @@ from app.schemas.presence import (
     SessionAuthRequest,
     SessionAuthResponse,
 )
-from app.services.geo import get_cells_for_radius, get_disk_cells, latlng_to_h3
-from app.services.ingestion import JobTracker, is_cell_fresh
-from app.services.presence import PresenceService
+from app.services.geo import get_cell_search_circle, get_cells_for_radius, get_disk_cells, latlng_to_h3
+from app.services.ingestion import (
+    create_ingestion_job,
+    get_ingestion_job,
+    is_cell_fresh,
+    is_cell_inflight,
+    upsert_geolocation_cell,
+)
+from app.services.presence import add_block_cache, list_nearby_presence_users, remove_block_cache
 from app.services.ranking import extract_vibe_dict, rank_places
+from app.services.rate_limit import distributed_cell_lock
 from app.services.redis_client import get_async_redis, get_sync_redis
 from app.services.security import create_user_token, decode_user_token
-from app.workers.tasks import discover_h3_cell_task
+from app.workers.tasks import ingest_h3_cell_task
 
 logger = get_logger(__name__)
 
@@ -83,13 +90,6 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
     return user
 
 
-def get_optional_user(authorization: Optional[str] = Header(default=None)) -> Optional[dict[str, str]]:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        return None
-    token = authorization.split(" ", 1)[1].strip()
-    return decode_user_token(token)
-
-
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok", "service": "spontaneous-api"}
@@ -127,7 +127,7 @@ async def create_ingestion(
     payload: CreateIngestionRequest,
     db: AsyncSession = Depends(get_async_db),
 ) -> CreateIngestionResponse:
-    """Check H3 geographic coverage and queue Celery discovery tasks for missing/stale cells."""
+    """For each H3 cell in the neighbor disk: lock, check DB freshness/TTL, insert/update GeolocationIndex, and enqueue task."""
     settings = get_app_settings()
     depth = (
         payload.neighbor_depth
@@ -137,44 +137,66 @@ async def create_ingestion(
     center_h3 = latlng_to_h3(payload.latitude, payload.longitude, settings.h3_resolution)
     target_cells = get_disk_cells(payload.latitude, payload.longitude, settings.h3_resolution, depth)
 
-    stmt = select(GeolocationIndex).where(GeolocationIndex.h3_index.in_(target_cells))
-    existing_rows = (await db.execute(stmt)).scalars().all()
-    by_cell = {row.h3_index: row for row in existing_rows}
-
+    sync_redis = get_sync_redis()
     cached_cells: list[str] = []
-    cells_to_ingest: list[str] = []
+    inflight_cells: list[str] = []
+    cells_to_enqueue: list[tuple[str, float, float, float]] = []
 
     for cell in target_cells:
-        record = by_cell.get(cell)
-        if is_cell_fresh(record, settings.geographic_cache_expiration_hours):
-            cached_cells.append(cell)
-        else:
-            cells_to_ingest.append(cell)
+        # Acquire per-cell lock before checking DB & updating/queuing to prevent duplicate dispatch race conditions.
+        with distributed_cell_lock(sync_redis, f"dispatch:{cell}", ttl_seconds=30) as acquired:
+            if not acquired:
+                logger.info("cell_dispatch_lock_busy", h3_index=cell)
+                inflight_cells.append(cell)
+                continue
 
-    sync_redis = get_sync_redis()
-    tracker = JobTracker(sync_redis)
-    job_id = tracker.create_job(
+            record = (
+                await db.execute(select(GeolocationIndex).where(GeolocationIndex.h3_index == cell))
+            ).scalar_one_or_none()
+
+            if is_cell_fresh(record, settings.geographic_cache_expiration_hours):
+                cached_cells.append(cell)
+                continue
+
+            if is_cell_inflight(record):
+                logger.info("cell_already_inflight", h3_index=cell, status=record.status)
+                inflight_cells.append(cell)
+                continue
+
+            center_lat, center_lon, radius_meters = get_cell_search_circle(cell)
+            await db.run_sync(
+                lambda sync_sess: upsert_geolocation_cell(
+                    sync_sess,
+                    cell,
+                    status="pending",
+                    center_lat=center_lat,
+                    center_lon=center_lon,
+                    radius_meters=radius_meters,
+                )
+            )
+            await db.commit()
+            cells_to_enqueue.append((cell, center_lon, center_lat, radius_meters))
+
+    queued_cell_ids = [c[0] for c in cells_to_enqueue]
+    job_id = create_ingestion_job(
+        redis_client=sync_redis,
         center_h3_index=center_h3,
         target_cells=target_cells,
-        queued_cells=cells_to_ingest,
+        queued_cells=queued_cell_ids + inflight_cells,
         cached_cells=cached_cells,
     )
 
-    # Queue Celery ingestion tasks; distributed locks inside workers prevent duplicate cell ingestion.
-    queued_cells: list[str] = []
-    for cell in cells_to_ingest:
-        lock_exists = sync_redis.exists(f"lock:ingest:h3:{cell}")
-        if lock_exists:
-            logger.info("cell_ingestion_already_locked", h3_index=cell, job_id=job_id)
-        discover_h3_cell_task.apply_async(args=[cell, job_id], queue="discovery")
-        queued_cells.append(cell)
+    for cell, center_lon, center_lat, radius_meters in cells_to_enqueue:
+        ingest_h3_cell_task.apply_async(
+            args=[job_id, cell, center_lon, center_lat, radius_meters]
+        )
 
-    status_value = "completed" if not queued_cells else "pending"
+    status_value = "completed" if not (queued_cell_ids or inflight_cells) else "pending"
     logger.info(
         "create_ingestion_dispatched",
         job_id=job_id,
         center_h3=center_h3,
-        queued=len(queued_cells),
+        queued=len(queued_cell_ids),
         cached=len(cached_cells),
     )
     return CreateIngestionResponse(
@@ -182,7 +204,7 @@ async def create_ingestion(
         status=status_value,
         center_h3_index=center_h3,
         target_cells=target_cells,
-        queued_cells=queued_cells,
+        queued_cells=queued_cell_ids,
         cached_cells=cached_cells,
     )
 
@@ -193,15 +215,28 @@ async def poll_ingestion(
     db: AsyncSession = Depends(get_async_db),
 ) -> PollJobResponse:
     """Return ingestion status, progress, completed cells, and discovered places (including partial results)."""
-    sync_redis = get_sync_redis()
-    tracker = JobTracker(sync_redis)
-    job = tracker.get_job(job_id)
+    job = get_ingestion_job(get_sync_redis(), job_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ingestion job not found")
 
     target_cells: list[str] = job["target_cells"]
+    completed_cells = set(job["completed_cells"])
+    failed_cells = set(job["failed_cells"])
     places: list[Place] = []
+
     if target_cells:
+        geo_rows = (
+            await db.execute(
+                select(GeolocationIndex).where(GeolocationIndex.h3_index.in_(target_cells))
+            )
+        ).scalars().all()
+        for row in geo_rows:
+            if row.status == "completed":
+                completed_cells.add(row.h3_index)
+                failed_cells.discard(row.h3_index)
+            elif row.status == "failed" and row.h3_index not in completed_cells:
+                failed_cells.add(row.h3_index)
+
         stmt = (
             select(Place)
             .where(Place.h3_index.in_(target_cells))
@@ -210,14 +245,22 @@ async def poll_ingestion(
         )
         places = list((await db.execute(stmt)).scalars().all())
 
+    total = max(1, len(target_cells))
+    done_count = len(completed_cells | failed_cells)
+    progress = round(min(100.0, (done_count / total) * 100.0), 1)
+    if done_count >= len(target_cells):
+        status_val = "completed" if not failed_cells else ("partial" if completed_cells else "failed")
+    else:
+        status_val = job["status"]
+
     summaries = [_place_to_summary(p) for p in places]
     return PollJobResponse(
         job_id=job["job_id"],
-        status=job["status"],
-        progress=job["progress"],
+        status=status_val,
+        progress=progress,
         total_cells=len(target_cells),
-        completed_cells=job["completed_cells"],
-        failed_cells=job["failed_cells"],
+        completed_cells=sorted(completed_cells),
+        failed_cells=sorted(failed_cells),
         discovered_count=len(summaries),
         discovered_places=summaries,
         error=job["error"],
@@ -227,9 +270,7 @@ async def poll_ingestion(
 @router.post("/ai")
 async def parse_ai_query(payload: AIQueryRequest) -> JSONResponse:
     """Transform a natural-language query into validated JSON filters, omitting unspecified preferences."""
-    provider = get_ai_provider()
-    structured = provider.parse_natural_query(payload.query)
-    # Omit unspecified preferences cleanly
+    structured = parse_natural_query(payload.query)
     return JSONResponse(content=structured.model_dump(exclude_none=True))
 
 
@@ -324,7 +365,6 @@ async def search_places(
         vibe_weights=parsed_weights or None,
     )
 
-    # Apply exact Haversine radius filter when requested
     if radius_meters is not None and lat is not None and lon is not None:
         ranked = [
             item
@@ -335,8 +375,7 @@ async def search_places(
     total = len(ranked)
     total_pages = max(1, math.ceil(total / effective_page_size)) if total > 0 else 0
     start = (page - 1) * effective_page_size
-    end = start + effective_page_size
-    page_items = ranked[start:end]
+    page_items = ranked[start : start + effective_page_size]
 
     summaries = [
         _place_to_summary(
@@ -367,8 +406,13 @@ async def get_nearby_presence(
     user: dict[str, str] = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
 ) -> list[PresenceUser]:
-    service = PresenceService(get_async_redis())
-    return await service.list_nearby_users(lat, lon, viewer_id=user["user_id"], db=db)
+    return await list_nearby_presence_users(
+        get_async_redis(),
+        lat,
+        lon,
+        viewer_id=user["user_id"],
+        db=db,
+    )
 
 
 @router.post("/presence/block", response_model=PresenceActionResponse)
@@ -390,8 +434,7 @@ async def block_user(
         db.add(UserBlock(blocker_id=user["user_id"], blocked_id=payload.blocked_user_id))
         await db.commit()
 
-    service = PresenceService(get_async_redis())
-    await service.add_block_cache(user["user_id"], payload.blocked_user_id)
+    await add_block_cache(get_async_redis(), user["user_id"], payload.blocked_user_id)
     return PresenceActionResponse(ok=True, message="User blocked")
 
 
@@ -408,8 +451,7 @@ async def unblock_user(
         )
     )
     await db.commit()
-    service = PresenceService(get_async_redis())
-    await service.remove_block_cache(user["user_id"], blocked_user_id)
+    await remove_block_cache(get_async_redis(), user["user_id"], blocked_user_id)
     return PresenceActionResponse(ok=True, message="User unblocked")
 
 

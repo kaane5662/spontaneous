@@ -5,11 +5,9 @@ import math
 import re
 from typing import Optional
 
-from app.providers.base import AIProvider, DiscoveredPlaceCandidate, PlacesProvider, is_excluded_place
+from app.providers.base import DiscoveredPlaceCandidate, is_excluded_place
 from app.schemas.place import AIPlaceClassificationOutput, AIQueryStructuredOutput
 
-# Realistic template places scattered deterministically around any requested H3 cell center
-# so developers and reviewers can explore anywhere in the world in mock mode.
 MOCK_PLACE_TEMPLATES: list[dict] = [
     {
         "slug": "velvet-roast-atelier",
@@ -263,7 +261,6 @@ MOCK_PLACE_TEMPLATES: list[dict] = [
             "productivity": 0.10, "entertainment": 0.40, "outdoor": 0.96, "scenic": 0.99,
         },
     },
-    # Intentionally include an excluded entry to validate exclusion logic in pipelines/tests
     {
         "slug": "apex-barber-and-office",
         "name": "Apex Barber & Corporate Office",
@@ -281,174 +278,160 @@ MOCK_PLACE_TEMPLATES: list[dict] = [
 ]
 
 
-class MockPlacesProvider(PlacesProvider):
-    provider_name = "mock_google_places"
+def mock_nearby_search(
+    center_lat: float,
+    center_lon: float,
+    radius_meters: float,
+    max_results: int = 20,
+    persistence_allowed: bool = True,
+) -> list[DiscoveredPlaceCandidate]:
+    """Generate deterministic mock places around a search circle for local development."""
+    bucket_lat = round(center_lat, 2)
+    bucket_lon = round(center_lon, 2)
+    bucket_hash = hashlib.md5(f"{bucket_lat:.2f}:{bucket_lon:.2f}".encode()).hexdigest()[:8]
 
-    def __init__(self, persistence_allowed: bool = True) -> None:
-        self.persistence_allowed = persistence_allowed
+    candidates: list[DiscoveredPlaceCandidate] = []
+    for tpl in MOCK_PLACE_TEMPLATES:
+        raw_types = tpl.get("raw_types", [])
+        if is_excluded_place(tpl["name"], raw_types):
+            continue
 
-    def nearby_search(
-        self,
-        center_lat: float,
-        center_lon: float,
-        radius_meters: float,
-        max_results: int = 20,
-    ) -> list[DiscoveredPlaceCandidate]:
-        # Create a deterministic spatial bucket key (~3km grid) so nearby cells share/overlap places cleanly
-        bucket_lat = round(center_lat, 2)
-        bucket_lon = round(center_lon, 2)
-        bucket_hash = hashlib.md5(f"{bucket_lat:.2f}:{bucket_lon:.2f}".encode()).hexdigest()[:8]
+        scale = max(0.4, min(1.3, radius_meters / 550.0))
+        lat = round(bucket_lat + tpl["dlat"] * scale, 6)
+        lon = round(bucket_lon + tpl["dlon"] * scale, 6)
 
-        candidates: list[DiscoveredPlaceCandidate] = []
-        for idx, tpl in enumerate(MOCK_PLACE_TEMPLATES):
-            raw_types = tpl.get("raw_types", [])
-            if is_excluded_place(tpl["name"], raw_types):
-                continue
+        dlat_m = (lat - center_lat) * 111_320.0
+        dlon_m = (lon - center_lon) * 111_320.0 * max(0.2, math.cos(math.radians(center_lat)))
+        if math.hypot(dlat_m, dlon_m) > max(radius_meters * 1.6, 1200.0):
+            continue
 
-            # Deterministic offset scaled to keep places within the search circle
-            scale = max(0.4, min(1.3, radius_meters / 550.0))
-            lat = round(bucket_lat + tpl["dlat"] * scale, 6)
-            lon = round(bucket_lon + tpl["dlon"] * scale, 6)
-
-            # Check approximate distance from requested center
-            dlat_m = (lat - center_lat) * 111_320.0
-            dlon_m = (lon - center_lon) * 111_320.0 * max(0.2, math.cos(math.radians(center_lat)))
-            if math.hypot(dlat_m, dlon_m) > max(radius_meters * 1.6, 1200.0):
-                continue
-
-            ext_id = f"mock_{bucket_hash}_{tpl['slug']}"
-            candidates.append(
-                DiscoveredPlaceCandidate(
-                    external_place_id=ext_id,
-                    name=tpl["name"],
-                    category=tpl["category"],
-                    maps_url=f"https://www.google.com/maps/search/?api=1&query={lat},{lon}",
-                    latitude=lat,
-                    longitude=lon,
-                    rating=tpl["rating"],
-                    review_count=tpl["review_count"],
-                    price_level=tpl["price_level"],
-                    editorial_summary=tpl["editorial_summary"],
-                    reviews=list(tpl["reviews"][:5]),
-                    raw_types=raw_types,
-                    persistence_allowed=self.persistence_allowed,
-                )
+        ext_id = f"mock_{bucket_hash}_{tpl['slug']}"
+        candidates.append(
+            DiscoveredPlaceCandidate(
+                external_place_id=ext_id,
+                name=tpl["name"],
+                category=tpl["category"],
+                maps_url=f"https://www.google.com/maps/search/?api=1&query={lat},{lon}",
+                latitude=lat,
+                longitude=lon,
+                rating=tpl["rating"],
+                review_count=tpl["review_count"],
+                price_level=tpl["price_level"],
+                editorial_summary=tpl["editorial_summary"],
+                reviews=list(tpl["reviews"][:5]),
+                raw_types=raw_types,
+                persistence_allowed=persistence_allowed,
             )
-            if len(candidates) >= max_results:
-                break
-
-        return candidates
-
-
-class MockAIProvider(AIProvider):
-    """Deterministic rule-based + keyword AI mock for development without an OpenAI key."""
-
-    def parse_natural_query(self, query: str) -> AIQueryStructuredOutput:
-        q = query.lower()
-        categories: list[str] = []
-        vibe_targets: dict[str, float] = {}
-        vibe_weights: dict[str, float] = {}
-        max_price: Optional[int] = None
-        min_price: Optional[int] = None
-        min_rating: Optional[float] = None
-
-        category_keywords = {
-            "cafes": ["cafe", "coffee", "espresso", "matcha", "latte", "tea"],
-            "restaurants": ["restaurant", "dinner", "lunch", "brunch", "food", "eat", "bistro", "dining"],
-            "bars": ["bar", "cocktail", "drinks", "pub", "wine", "listening bar"],
-            "nightclubs": ["club", "nightclub", "dance", "dj", "rave", "techno"],
-            "parks": ["park", "walk", "picnic", "nature", "trail", "garden"],
-            "museums": ["museum", "gallery", "art", "exhibition"],
-            "libraries": ["library", "libraries", "quiet hall"],
-            "bookstores": ["bookstore", "bookshop", "books", "reading"],
-            "landmarks": ["landmark", "overlook", "viewpoint", "monument", "historic"],
-            "shopping": ["shop", "shopping", "market", "boutique", "stalls"],
-            "entertainment": ["arcade", "bowling", "entertainment", "games", "fun", "cinema"],
-        }
-        for cat, words in category_keywords.items():
-            if any(re.search(rf"\b{re.escape(w)}s?\b", q) for w in words):
-                categories.append(cat)
-
-        # Price cues (check longest / most specific dollar tiers first)
-        if any(w in q for w in ["free", "no cost"]):
-            max_price = 0
-        elif any(w in q for w in ["upscale", "fancy", "luxury", "fine dining", "splurge"]) or "$$$" in q:
-            min_price = 2
-        elif any(w in q for w in ["moderate", "reasonable"]) or "$$" in q:
-            max_price = 2
-        elif any(w in q for w in ["cheap", "budget", "affordable", "inexpensive", "under 15"]) or re.search(
-            r"\bunder \$(?!\$)", q
-        ):
-            max_price = 1
-
-        # Rating cues
-        if any(w in q for w in ["top rated", "best", "highly rated", "4.5+", "great reviews"]):
-            min_rating = 4.5
-
-        # Vibe mappings
-        vibe_cues: list[tuple[list[str], str, float, float]] = [
-            (["cozy", "warm", "snug", "intimate", "comfy"], "cozy", 0.9, 1.5),
-            (["aesthetic", "instagram", "pretty", "photogenic", "design", "vibey"], "aesthetic", 0.88, 1.3),
-            (["upscale", "fancy", "elegant", "classy", "luxury"], "upscale", 0.85, 1.3),
-            (["energetic", "lively", "energetic", "high energy", "party", "upbeat"], "energy", 0.85, 1.3),
-            (["quiet", "calm", "chill", "relaxed", "peaceful"], "energy", 0.2, 1.3),
-            (["uncrowded", "not crowded", "empty", "quiet"], "crowded", 0.25, 1.2),
-            (["bustling", "crowded", "packed"], "crowded", 0.8, 1.1),
-            (["romantic", "date", "date night", "anniversary"], "romantic", 0.92, 1.6),
-            (["social", "friends", "group", "hangout", "meet people"], "social", 0.85, 1.4),
-            (["family", "kids", "family friendly", "children"], "family_friendly", 0.9, 1.5),
-            (["study", "studying", "work", "laptop", "focus", "productive", "read"], "productivity", 0.9, 1.6),
-            (["fun", "games", "entertainment", "exciting"], "entertainment", 0.85, 1.3),
-            (["outdoor", "outside", "patio", "rooftop", "open air", "fresh air"], "outdoor", 0.88, 1.4),
-            (["scenic", "view", "views", "sunset", "skyline", "lake"], "scenic", 0.88, 1.4),
-        ]
-        for cues, attr, target, weight in vibe_cues:
-            if any(c in q for c in cues):
-                vibe_targets[attr] = target
-                vibe_weights[attr] = weight
-
-        return AIQueryStructuredOutput(
-            categories=categories or None,
-            min_price_level=min_price,
-            max_price_level=max_price,
-            min_rating=min_rating,
-            vibe_targets=vibe_targets or None,
-            vibe_weights=vibe_weights or None,
         )
+        if len(candidates) >= max_results:
+            break
 
-    def classify_place(
-        self,
-        name: str,
-        category: str,
-        editorial_summary: Optional[str],
-        reviews: list[str],
-        price_level: Optional[int],
-        rating: Optional[float],
-    ) -> AIPlaceClassificationOutput:
-        # Match against mock templates when available for ultra-clean scores
-        for tpl in MOCK_PLACE_TEMPLATES:
-            if tpl["name"].lower() == name.lower():
-                vibes = tpl["vibes"]
-                return AIPlaceClassificationOutput(
-                    description=tpl["editorial_summary"],
-                    **vibes,
-                )
+    return candidates
 
-        # Fallback heuristic from text evidence only; leave unsupported attributes None
-        text = " ".join(filter(None, [editorial_summary, *reviews])).lower()
-        scores: dict[str, Optional[float]] = {
-            "cozy": 0.85 if any(w in text for w in ("cozy", "warm", "intimate")) else None,
-            "aesthetic": 0.85 if any(w in text for w in ("aesthetic", "design", "photogenic")) else None,
-            "upscale": 0.85 if (price_level is not None and price_level >= 3) or "upscale" in text else None,
-            "energy": 0.85 if any(w in text for w in ("lively", "electric", "loud")) else (0.25 if "quiet" in text else None),
-            "crowded": 0.80 if any(w in text for w in ("packed", "bustling")) else (0.30 if "quiet" in text else None),
-            "romantic": 0.85 if any(w in text for w in ("romantic", "date", "candlelit")) else None,
-            "social": 0.80 if any(w in text for w in ("friends", "social", "group")) else None,
-            "family_friendly": 0.85 if any(w in text for w in ("family", "kids")) else None,
-            "productivity": 0.85 if any(w in text for w in ("study", "wifi", "laptop", "work")) else None,
-            "entertainment": 0.85 if any(w in text for w in ("music", "games", "fun")) else None,
-            "outdoor": 0.85 if any(w in text for w in ("outdoor", "patio", "park", "trail")) else None,
-            "scenic": 0.85 if any(w in text for w in ("scenic", "view", "sunset")) else None,
-        }
-        desc = editorial_summary or f"A {category[:-1] if category.endswith('s') else category} spot rated {rating or 'well'} by visitors."
-        return AIPlaceClassificationOutput(description=desc[:580], **scores)
+
+def mock_parse_natural_query(query: str) -> AIQueryStructuredOutput:
+    """Deterministic keyword-based query parser for development without an OpenAI key."""
+    q = query.lower()
+    categories: list[str] = []
+    vibe_targets: dict[str, float] = {}
+    vibe_weights: dict[str, float] = {}
+    max_price: Optional[int] = None
+    min_price: Optional[int] = None
+    min_rating: Optional[float] = None
+
+    category_keywords = {
+        "cafes": ["cafe", "coffee", "espresso", "matcha", "latte", "tea"],
+        "restaurants": ["restaurant", "dinner", "lunch", "brunch", "food", "eat", "bistro", "dining"],
+        "bars": ["bar", "cocktail", "drinks", "pub", "wine", "listening bar"],
+        "nightclubs": ["club", "nightclub", "dance", "dj", "rave", "techno"],
+        "parks": ["park", "walk", "picnic", "nature", "trail", "garden"],
+        "museums": ["museum", "gallery", "art", "exhibition"],
+        "libraries": ["library", "libraries", "quiet hall"],
+        "bookstores": ["bookstore", "bookshop", "books", "reading"],
+        "landmarks": ["landmark", "overlook", "viewpoint", "monument", "historic"],
+        "shopping": ["shop", "shopping", "market", "boutique", "stalls"],
+        "entertainment": ["arcade", "bowling", "entertainment", "games", "fun", "cinema"],
+    }
+    for cat, words in category_keywords.items():
+        if any(re.search(rf"\b{re.escape(w)}s?\b", q) for w in words):
+            categories.append(cat)
+
+    if any(w in q for w in ["free", "no cost"]):
+        max_price = 0
+    elif any(w in q for w in ["upscale", "fancy", "luxury", "fine dining", "splurge"]) or "$$$" in q:
+        min_price = 2
+    elif any(w in q for w in ["moderate", "reasonable"]) or "$$" in q:
+        max_price = 2
+    elif any(w in q for w in ["cheap", "budget", "affordable", "inexpensive", "under 15"]) or re.search(
+        r"\bunder \$(?!\$)", q
+    ):
+        max_price = 1
+
+    if any(w in q for w in ["top rated", "best", "highly rated", "4.5+", "great reviews"]):
+        min_rating = 4.5
+
+    vibe_cues: list[tuple[list[str], str, float, float]] = [
+        (["cozy", "warm", "snug", "intimate", "comfy"], "cozy", 0.9, 1.5),
+        (["aesthetic", "instagram", "pretty", "photogenic", "design", "vibey"], "aesthetic", 0.88, 1.3),
+        (["upscale", "fancy", "elegant", "classy", "luxury"], "upscale", 0.85, 1.3),
+        (["energetic", "lively", "high energy", "party", "upbeat"], "energy", 0.85, 1.3),
+        (["quiet", "calm", "chill", "relaxed", "peaceful"], "energy", 0.2, 1.3),
+        (["uncrowded", "not crowded", "empty", "quiet"], "crowded", 0.25, 1.2),
+        (["bustling", "crowded", "packed"], "crowded", 0.8, 1.1),
+        (["romantic", "date", "date night", "anniversary"], "romantic", 0.92, 1.6),
+        (["social", "friends", "group", "hangout", "meet people"], "social", 0.85, 1.4),
+        (["family", "kids", "family friendly", "children"], "family_friendly", 0.9, 1.5),
+        (["study", "studying", "work", "laptop", "focus", "productive", "read"], "productivity", 0.9, 1.6),
+        (["fun", "games", "entertainment", "exciting"], "entertainment", 0.85, 1.3),
+        (["outdoor", "outside", "patio", "rooftop", "open air", "fresh air"], "outdoor", 0.88, 1.4),
+        (["scenic", "view", "views", "sunset", "skyline", "lake"], "scenic", 0.88, 1.4),
+    ]
+    for cues, attr, target, weight in vibe_cues:
+        if any(c in q for c in cues):
+            vibe_targets[attr] = target
+            vibe_weights[attr] = weight
+
+    return AIQueryStructuredOutput(
+        categories=categories or None,
+        min_price_level=min_price,
+        max_price_level=max_price,
+        min_rating=min_rating,
+        vibe_targets=vibe_targets or None,
+        vibe_weights=vibe_weights or None,
+    )
+
+
+def mock_classify_place(
+    name: str,
+    category: str,
+    editorial_summary: Optional[str],
+    reviews: list[str],
+    price_level: Optional[int],
+    rating: Optional[float],
+) -> AIPlaceClassificationOutput:
+    """Deterministic place classifier for development without an OpenAI key."""
+    for tpl in MOCK_PLACE_TEMPLATES:
+        if tpl["name"].lower() == name.lower():
+            return AIPlaceClassificationOutput(
+                description=tpl["editorial_summary"],
+                **tpl["vibes"],
+            )
+
+    text = " ".join(filter(None, [editorial_summary, *reviews])).lower()
+    scores: dict[str, Optional[float]] = {
+        "cozy": 0.85 if any(w in text for w in ("cozy", "warm", "intimate")) else None,
+        "aesthetic": 0.85 if any(w in text for w in ("aesthetic", "design", "photogenic")) else None,
+        "upscale": 0.85 if (price_level is not None and price_level >= 3) or "upscale" in text else None,
+        "energy": 0.85 if any(w in text for w in ("lively", "electric", "loud")) else (0.25 if "quiet" in text else None),
+        "crowded": 0.80 if any(w in text for w in ("packed", "bustling")) else (0.30 if "quiet" in text else None),
+        "romantic": 0.85 if any(w in text for w in ("romantic", "date", "candlelit")) else None,
+        "social": 0.80 if any(w in text for w in ("friends", "social", "group")) else None,
+        "family_friendly": 0.85 if any(w in text for w in ("family", "kids")) else None,
+        "productivity": 0.85 if any(w in text for w in ("study", "wifi", "laptop", "work")) else None,
+        "entertainment": 0.85 if any(w in text for w in ("music", "games", "fun")) else None,
+        "outdoor": 0.85 if any(w in text for w in ("outdoor", "patio", "park", "trail")) else None,
+        "scenic": 0.85 if any(w in text for w in ("scenic", "view", "sunset")) else None,
+    }
+    singular = category[:-1] if category.endswith("s") else category
+    desc = editorial_summary or f"A {singular} spot rated {rating or 'well'} by visitors."
+    return AIPlaceClassificationOutput(description=desc[:580], **scores)

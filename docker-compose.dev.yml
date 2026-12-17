@@ -63,11 +63,12 @@ services:
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app/app"
 
-  celery_discovery:
+  celery_worker:
     build:
       context: .
       dockerfile: backend/Dockerfile.dev
-    container_name: spontaneous-celery-discovery-dev
+    image: spontaneous-celery:dev
+    container_name: spontaneous-celery-worker-dev
     env_file:
       - path: .env.example
         required: true
@@ -92,38 +93,7 @@ services:
       redis:
         condition: service_healthy
     command: >
-      watchfiles --filter python "celery -A app.workers.celery_app worker -Q discovery --concurrency=5 --loglevel=info" /app/app
-
-  celery_classification:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile.dev
-    container_name: spontaneous-celery-classification-dev
-    env_file:
-      - path: .env.example
-        required: true
-      - path: .env
-        required: false
-    environment:
-      APP_ENV: development
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
-      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
-      SETTINGS_PATH: /app/settings.json
-      WATCHFILES_FORCE_POLLING: "true"
-    volumes:
-      - ./backend:/app
-      - /app/.venv
-      - ./settings.json:/app/settings.json:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    command: >
-      watchfiles --filter python "celery -A app.workers.celery_app worker -Q classification --concurrency=5 --loglevel=info" /app/app
+      watchfiles --filter python "celery -A app.workers.celery_app worker --concurrency=5 --loglevel=info" /app/app
 
   frontend:
     build:

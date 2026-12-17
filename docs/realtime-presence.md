@@ -8,7 +8,7 @@
 
 ## Pub/Sub Channels & Heartbeat Expiration
 
-- On `enable` or `heartbeat`, `PresenceService`:
+- On `enable` or `heartbeat`, `enable_or_update_presence`:
   - Stores user presence in Redis (`presence:user:{user_id}`) with TTL = `presence_expiration_seconds` (90 seconds).
   - Subscribes the WebSocket to Redis Pub/Sub channels (`presence:channel:{h3_index}`) covering the user's current and neighboring H3 cells, updating subscriptions automatically as they move.
   - Broadcasts `join` and `update` events to nearby subscribers.

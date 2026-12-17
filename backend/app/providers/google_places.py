@@ -6,7 +6,7 @@ import httpx
 
 from app.core.constants import EXCLUDED_GOOGLE_PLACE_TYPES
 from app.core.logging import get_logger
-from app.providers.base import DiscoveredPlaceCandidate, PlacesProvider, is_excluded_place
+from app.providers.base import DiscoveredPlaceCandidate, is_excluded_place
 
 logger = get_logger(__name__)
 
@@ -65,101 +65,92 @@ PRICE_LEVEL_MAP: dict[str, int] = {
 
 
 def map_google_category(types: list[str]) -> str:
-    for t in types:
-        if t in GOOGLE_TYPE_TO_STANDARD:
-            return GOOGLE_TYPE_TO_STANDARD[t]
+    for place_type in types:
+        if place_type in GOOGLE_TYPE_TO_STANDARD:
+            return GOOGLE_TYPE_TO_STANDARD[place_type]
     return "entertainment"
 
 
-class GooglePlacesProvider(PlacesProvider):
-    provider_name = "google_places"
+def google_nearby_search(
+    center_lat: float,
+    center_lon: float,
+    radius_meters: float,
+    max_results: int = 20,
+    *,
+    api_key: str,
+    persistence_allowed: bool = True,
+    timeout_seconds: float = 12.0,
+) -> list[DiscoveredPlaceCandidate]:
+    """Fetch up to 20 nearby places and up to 5 reviews per place from Google Places API (New)."""
+    logger.info(f"API KEY {api_key}")
+    logger.info(f"Starting the google maps location api search")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": (
+            "places.id,places.displayName,places.types,places.location,"
+            "places.rating,places.userRatingCount,places.priceLevel,"
+            "places.googleMapsUri,places.editorialSummary,places.reviews"
+        ),
+    }
+    payload: dict[str, Any] = {
+        "includedTypes": INCLUDED_GOOGLE_TYPES,
+        "excludedTypes": list(EXCLUDED_GOOGLE_PLACE_TYPES),
+        "maxResultCount": min(20, max_results),
+        "locationRestriction": {
+            "circle": {
+                "center": {"latitude": center_lat, "longitude": center_lon},
+                "radius": min(50000.0, max(50.0, radius_meters)),
+            }
+        },
+    }
 
-    def __init__(
-        self,
-        api_key: str,
-        persistence_allowed: bool = True,
-        timeout_seconds: float = 12.0,
-    ) -> None:
-        self.api_key = api_key
-        self.persistence_allowed = persistence_allowed
-        self.timeout_seconds = timeout_seconds
+    with httpx.Client(timeout=timeout_seconds) as client:
+        response = client.post(GOOGLE_PLACES_NEARBY_URL, headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+    logger.info(f"Fully raw json data from places API {data}")
+    results: list[DiscoveredPlaceCandidate] = []
+    for raw in data.get("places", []):
+        name = (raw.get("displayName") or {}).get("text") or "Unnamed Place"
+        raw_types: list[str] = raw.get("types") or []
+        if is_excluded_place(name, raw_types):
+            continue
 
-    def nearby_search(
-        self,
-        center_lat: float,
-        center_lon: float,
-        radius_meters: float,
-        max_results: int = 20,
-    ) -> list[DiscoveredPlaceCandidate]:
-        logger.info("Creating search request")
-        headers = {
-            "Content-Type": "application/json",
-            "X-Goog-Api-Key": self.api_key,
-            "X-Goog-FieldMask": (
-                "places.id,places.displayName,places.types,places.location,"
-                "places.rating,places.userRatingCount,places.priceLevel,"
-                "places.googleMapsUri,places.editorialSummary,places.reviews"
-            ),
-        }
-        payload: dict[str, Any] = {
-            "includedTypes": INCLUDED_GOOGLE_TYPES,
-            "excludedTypes": list(EXCLUDED_GOOGLE_PLACE_TYPES),
-            "maxResultCount": min(20, max_results),
-            "locationRestriction": {
-                "circle": {
-                    "center": {"latitude": center_lat, "longitude": center_lon},
-                    "radius": min(50000.0, max(50.0, radius_meters)),
-                }
-            },
-        }
+        loc = raw.get("location") or {}
+        lat = loc.get("latitude")
+        lon = loc.get("longitude")
+        if lat is None or lon is None:
+            continue
 
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            response = client.post(GOOGLE_PLACES_NEARBY_URL, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        reviews_raw = raw.get("reviews") or []
+        reviews: list[str] = []
+        for rev in reviews_raw[:5]:
+            txt = ((rev.get("text") or {}).get("text")) or ((rev.get("originalText") or {}).get("text"))
+            if txt:
+                reviews.append(txt.strip())
 
-        logger.info(f'there is data from this {data}')
-        results: list[DiscoveredPlaceCandidate] = []
-        for raw in data.get("places", []):
-            name = (raw.get("displayName") or {}).get("text") or "Unnamed Place"
-            raw_types: list[str] = raw.get("types") or []
-            if is_excluded_place(name, raw_types):
-                continue
-            
+        price_str: Optional[str] = raw.get("priceLevel")
+        price_level = PRICE_LEVEL_MAP.get(price_str) if price_str else None
+        editorial = (raw.get("editorialSummary") or {}).get("text")
 
-            loc = raw.get("location") or {}
-            lat = loc.get("latitude")
-            lon = loc.get("longitude")
-            if lat is None or lon is None:
-                continue
-
-            reviews_raw = raw.get("reviews") or []
-            reviews: list[str] = []
-            for rev in reviews_raw[:5]:
-                txt = ((rev.get("text") or {}).get("text")) or ((rev.get("originalText") or {}).get("text"))
-                if txt:
-                    reviews.append(txt.strip())
-
-            price_str: Optional[str] = raw.get("priceLevel")
-            price_level = PRICE_LEVEL_MAP.get(price_str) if price_str else None
-            editorial = (raw.get("editorialSummary") or {}).get("text")
-
-            results.append(
-                DiscoveredPlaceCandidate(
-                    external_place_id=str(raw["id"]),
-                    name=name,
-                    category=map_google_category(raw_types),
-                    maps_url=raw.get("googleMapsUri"),
-                    latitude=float(lat),
-                    longitude=float(lon),
-                    rating=float(raw["rating"]) if raw.get("rating") is not None else None,
-                    review_count=int(raw["userRatingCount"]) if raw.get("userRatingCount") is not None else None,
-                    price_level=price_level,
-                    editorial_summary=editorial,
-                    reviews=reviews,
-                    raw_types=raw_types,
-                    persistence_allowed=self.persistence_allowed,
-                )
+        results.append(
+            DiscoveredPlaceCandidate(
+                external_place_id=str(raw["id"]),
+                name=name,
+                category=map_google_category(raw_types),
+                maps_url=raw.get("googleMapsUri"),
+                latitude=float(lat),
+                longitude=float(lon),
+                rating=float(raw["rating"]) if raw.get("rating") is not None else None,
+                review_count=int(raw["userRatingCount"]) if raw.get("userRatingCount") is not None else None,
+                price_level=price_level,
+                editorial_summary=editorial,
+                reviews=reviews,
+                raw_types=raw_types,
+                persistence_allowed=persistence_allowed,
             )
-        logger.info("google_places_nearby_fetched", count=len(results), lat=center_lat, lon=center_lon)
-        return results
+        )
+
+    logger.info("google_places_nearby_fetched", count=len(results), lat=center_lat, lon=center_lon)
+    return results

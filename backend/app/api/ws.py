@@ -8,7 +8,13 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
-from app.services.presence import PresenceService
+from app.services.presence import (
+    disable_presence,
+    enable_or_update_presence,
+    get_blocked_user_ids,
+    list_nearby_presence_users,
+    presence_channel_name,
+)
 from app.services.redis_client import get_async_redis
 from app.services.security import decode_user_token
 
@@ -34,14 +40,13 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
 
     await websocket.accept()
     redis_client = get_async_redis()
-    service = PresenceService(redis_client)
     pubsub = redis_client.pubsub()
     subscribed_channels: set[str] = set()
     sharing_enabled = False
 
     async def _update_subscriptions(cells: list[str]) -> None:
         nonlocal subscribed_channels
-        desired = {service._channel(c) for c in cells}
+        desired = {presence_channel_name(c) for c in cells}
         to_add = desired - subscribed_channels
         to_remove = subscribed_channels - desired
         if to_add:
@@ -67,7 +72,7 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
                     continue
 
                 async with AsyncSessionLocal() as db:
-                    blocked_ids = await service.get_blocked_ids(user_id, db)
+                    blocked_ids = await get_blocked_user_ids(redis_client, user_id, db)
                 if sender_id and sender_id in blocked_ids:
                     continue
 
@@ -89,7 +94,7 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
 
             if msg_type == "disable":
                 sharing_enabled = False
-                await service.disable(user_id)
+                await disable_presence(redis_client, user_id)
                 if subscribed_channels:
                     await pubsub.unsubscribe(*subscribed_channels)
                     subscribed_channels.clear()
@@ -103,7 +108,8 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
                     continue
 
                 sharing_enabled = True
-                presence_user, cells, _ = await service.enable_or_update(
+                presence_user, cells, _ = await enable_or_update_presence(
+                    redis_client=redis_client,
                     user_id=user_id,
                     display_name=display_name,
                     latitude=float(lat),
@@ -114,7 +120,8 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
                 await _update_subscriptions(cells)
 
                 async with AsyncSessionLocal() as db:
-                    nearby = await service.list_nearby_users(
+                    nearby = await list_nearby_presence_users(
+                        redis_client,
                         float(lat),
                         float(lon),
                         viewer_id=user_id,
@@ -139,7 +146,7 @@ async def websocket_presence(websocket: WebSocket, token: Optional[str] = None) 
         forward_task.cancel()
         if sharing_enabled:
             try:
-                await service.disable(user_id)
+                await disable_presence(redis_client, user_id)
             except Exception as exc:
                 logger.warning("ws_cleanup_disable_failed", user_id=user_id, error=str(exc))
         try:

@@ -8,14 +8,13 @@ from httpx import ASGITransport, AsyncClient
 from app.api import routes as api_routes
 from app.db.session import get_async_db
 from app.main import app
-from app.providers.mock_data import MockAIProvider, MockPlacesProvider
+from app.providers.mock_data import mock_classify_place, mock_nearby_search
 from app.services.geo import latlng_to_h3
-from app.services.ingestion import ingest_h3_cell_sync
+from app.services.ingestion import ingest_h3_cell_pipeline
 
 
 @pytest.mark.asyncio
 async def test_api_end_to_end_flow(async_db_session, sync_db_session, fake_sync_redis, fake_async_redis, monkeypatch):
-    # Override DB and Redis dependencies with isolated test doubles
     async def _override_db():
         yield async_db_session
 
@@ -23,24 +22,25 @@ async def test_api_end_to_end_flow(async_db_session, sync_db_session, fake_sync_
     monkeypatch.setattr(api_routes, "get_sync_redis", lambda: fake_sync_redis)
     monkeypatch.setattr(api_routes, "get_async_redis", lambda: fake_async_redis)
 
-    # Execute Celery dispatch synchronously against our test sync DB so /poll sees real ingested places
-    def _fake_apply_async(args, queue=None):
-        h3_idx, job_id = args
-        # Mirror into async_db_session by running on the same sqlite file? Even simpler: ingest into async_db via sync engine on same url
-        ingest_h3_cell_sync(
+    def _fake_apply_async(args, **kwargs):
+        job_id, h3_idx, h3_lon, h3_lat, h3_radius = args
+        ingest_h3_cell_pipeline(
             session=sync_db_session,
             redis_client=fake_sync_redis,
-            places_provider=MockPlacesProvider(),
-            ai_provider=MockAIProvider(),
-            h3_index=h3_idx,
+            search_fn=mock_nearby_search,
+            classify_fn=mock_classify_place,
+            provider_key="mock_google_places",
             job_id=job_id,
+            h3_index=h3_idx,
+            h3_center_lon=h3_lon,
+            h3_center_lat=h3_lat,
+            h3_center_radius=h3_radius,
         )
 
-    monkeypatch.setattr(api_routes.discover_h3_cell_task, "apply_async", _fake_apply_async)
+    monkeypatch.setattr(api_routes.ingest_h3_cell_task, "apply_async", _fake_apply_async)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Health & config
         health = await client.get("/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
@@ -50,29 +50,25 @@ async def test_api_end_to_end_flow(async_db_session, sync_db_session, fake_sync_
         assert cfg.json()["h3_resolution"] == 8
         assert cfg.json()["pagination"] == 10
 
-        # AI structured query parsing omits unspecified preferences
         ai_res = await client.post("/ai", json={"query": "Cozy aesthetic cafe for studying under $$"})
         assert ai_res.status_code == 200
         ai_json = ai_res.json()
         assert "cafes" in ai_json["categories"]
         assert ai_json["max_price_level"] == 2
-        assert "min_rating" not in ai_json  # Omitted because unspecified
+        assert "min_rating" not in ai_json
 
-        # Create ingestion job
         create_res = await client.post("/create", json={"latitude": 37.7749, "longitude": -122.4194})
         assert create_res.status_code == 200
         create_data = create_res.json()
         assert create_data["center_h3_index"] == latlng_to_h3(37.7749, -122.4194, 8)
         assert len(create_data["target_cells"]) == 7
 
-        # Poll job reaches terminal completed state
         poll_res = await client.get(f"/poll/{create_data['job_id']}")
         assert poll_res.status_code == 200
         poll_data = poll_res.json()
         assert poll_data["status"] == "completed"
         assert poll_data["progress"] == 100.0
 
-        # Auth session & presence block/report
         auth_res = await client.post("/auth/session", json={"display_name": "Tester"})
         assert auth_res.status_code == 200
         token = auth_res.json()["access_token"]
@@ -92,7 +88,7 @@ async def test_api_end_to_end_flow(async_db_session, sync_db_session, fake_sync_
 
 
 @pytest.mark.asyncio
-async def test_search_endpoint_pagination_and_haversine(async_db_session, monkeypatch):
+async def test_search_endpoint_pagination_and_haversine(async_db_session):
     from app.db.models import Place
 
     h3_idx = latlng_to_h3(37.7749, -122.4194, 8)

@@ -6,7 +6,6 @@ from openai import OpenAI
 
 from app.core.constants import STANDARD_CATEGORIES, VIBE_ATTRIBUTES
 from app.core.logging import get_logger
-from app.providers.base import AIProvider
 from app.schemas.place import AIPlaceClassificationOutput, AIQueryStructuredOutput
 
 logger = get_logger(__name__)
@@ -27,56 +26,65 @@ Given a place's name, category, summary, metadata, and up to 5 visitor reviews:
 CRITICAL: If the provided evidence does NOT support scoring an attribute, return null for that attribute rather than guessing or inventing information."""
 
 
-class OpenAIProvider(AIProvider):
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini", timeout_seconds: float = 20.0) -> None:
-        self.client = OpenAI(api_key=api_key, timeout=timeout_seconds)
-        self.model = model
+def openai_parse_natural_query(
+    query: str,
+    *,
+    api_key: str,
+    model: str = "gpt-4o-mini",
+    timeout_seconds: float = 20.0,
+) -> AIQueryStructuredOutput:
+    """Parse a natural-language query into structured filters using OpenAI structured outputs."""
+    client = OpenAI(api_key=api_key, timeout=timeout_seconds)
+    completion = client.beta.chat.completions.parse(
+        model=model,
+        messages=[
+            {"role": "system", "content": QUERY_SYSTEM_PROMPT},
+            {"role": "user", "content": query},
+        ],
+        response_format=AIQueryStructuredOutput,
+        temperature=0.1,
+    )
+    parsed = completion.choices[0].message.parsed
+    if parsed is None:
+        raise ValueError("OpenAI returned an empty structured query output")
+    logger.info("openai_query_parsed", model=model)
+    return parsed
 
-    def parse_natural_query(self, query: str) -> AIQueryStructuredOutput:
-        completion = self.client.beta.chat.completions.parse(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": QUERY_SYSTEM_PROMPT},
-                {"role": "user", "content": query},
-            ],
-            response_format=AIQueryStructuredOutput,
-            temperature=0.1,
-        )
-        parsed = completion.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError("OpenAI returned an empty structured query output")
-        logger.info("openai_query_parsed", model=self.model)
-        return parsed
 
-    def classify_place(
-        self,
-        name: str,
-        category: str,
-        editorial_summary: Optional[str],
-        reviews: list[str],
-        price_level: Optional[int],
-        rating: Optional[float],
-    ) -> AIPlaceClassificationOutput:
-        reviews_block = "\n".join(f"- {r}" for r in reviews[:5]) if reviews else "No reviews available."
-        user_prompt = (
-            f"Place Name: {name}\n"
-            f"Category: {category}\n"
-            f"Rating: {rating if rating is not None else 'Unknown'}\n"
-            f"Price Level (0-4): {price_level if price_level is not None else 'Unknown'}\n"
-            f"Editorial Summary: {editorial_summary or 'None'}\n"
-            f"Reviews:\n{reviews_block}"
-        )
-        completion = self.client.beta.chat.completions.parse(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": CLASSIFY_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format=AIPlaceClassificationOutput,
-            temperature=0.1,
-        )
-        parsed = completion.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError("OpenAI returned an empty classification output")
-        logger.info("openai_place_classified", place=name, model=self.model)
-        return parsed
+def openai_classify_place(
+    name: str,
+    category: str,
+    editorial_summary: Optional[str],
+    reviews: list[str],
+    price_level: Optional[int],
+    rating: Optional[float],
+    *,
+    api_key: str,
+    model: str = "gpt-4o-mini",
+    timeout_seconds: float = 20.0,
+) -> AIPlaceClassificationOutput:
+    """Generate a grounded description and 12 vibe scores using OpenAI structured outputs."""
+    client = OpenAI(api_key=api_key, timeout=timeout_seconds)
+    reviews_block = "\n".join(f"- {r}" for r in reviews[:5]) if reviews else "No reviews available."
+    user_prompt = (
+        f"Place Name: {name}\n"
+        f"Category: {category}\n"
+        f"Rating: {rating if rating is not None else 'Unknown'}\n"
+        f"Price Level (0-4): {price_level if price_level is not None else 'Unknown'}\n"
+        f"Editorial Summary: {editorial_summary or 'None'}\n"
+        f"Reviews:\n{reviews_block}"
+    )
+    completion = client.beta.chat.completions.parse(
+        model=model,
+        messages=[
+            {"role": "system", "content": CLASSIFY_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        response_format=AIPlaceClassificationOutput,
+        temperature=0.1,
+    )
+    parsed = completion.choices[0].message.parsed
+    if parsed is None:
+        raise ValueError("OpenAI returned an empty classification output")
+    logger.info("openai_place_classified", place=name, model=model)
+    return parsed

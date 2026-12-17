@@ -6,17 +6,20 @@
 - A k-ring disk (`h3.grid_disk`) with `neighboring_cell_depth: 1` selects the center cell plus its 6 immediate neighbors (7 cells total).
 - Each cell's search circle `(center_lat, center_lon, radius_meters)` is calculated from the H3 cell center to its furthest boundary vertex (plus a 5% overlap buffer).
 
-## Shared Coverage & Freshness (`POST /create` & `GET /poll/{job_id}`)
+## Shared Coverage & Locking (`POST /create` & `GET /poll/{job_id}`)
 
-1. `POST /create` inspects `GeolocationIndex` for all target cells.
-2. Cells with `status` in `("completed", "partial")` and `last_ingested_at` within `geographic_cache_expiration_hours` (8 hours) are marked cached and reused immediately across all users.
-3. Missing, stale (> 8 hours), or `failed` cells are queued onto the Celery `discovery` queue.
-4. Existing places remain queryable in PostgreSQL during refreshes.
-5. `GET /poll/{job_id}` returns job `status`, percentage `progress`, `completed_cells`, `failed_cells`, and currently discovered `Place` rows so the UI can display partial results immediately and stop polling on terminal states (`completed`, `partial`, `failed`).
+For each `h3_index` in the neighbor disk, `POST /create`:
+1. Acquires a per-cell Redis lock (`lock:ingest:h3:dispatch:{h3_index}`) before querying PostgreSQL to prevent race conditions across concurrent requests.
+2. Checks `GeolocationIndex`:
+   - If `status` is `completed`/`partial` and `last_ingested_at` is within `geographic_cache_expiration_hours` (`8` hours in `settings.json`), the cell is marked cached and reused.
+   - If already `pending` or `processing` (in-flight), duplicate queuing is skipped.
+   - If missing, expired, or `failed`, `GeolocationIndex` is upserted with `status = "pending"` and `(job_id, h3_index, h3_center_lon, h3_center_lat, h3_center_radius)` is enqueued onto `ingest_h3_cell_task`.
+3. `GET /poll/{job_id}` returns `status`, `progress`, `completed_cells`, `failed_cells`, and discovered `Place` rows so partial results are available immediately.
 
-## Distributed Locking, Adaptive Subdivision & Deduplication
+## Single-Task Ingestion (`ingest_h3_cell_task`)
 
-- **Redis Distributed Lock (`lock:ingest:h3:{h3_index}`)**: Acquired with `SET NX EX` and released via Lua compare-and-delete so concurrent requests for the same hex cell do not trigger duplicate API calls.
-- **Adaptive Subdivision**: If `PlacesProvider.nearby_search` hits the 20-result cap and the current cell resolution is below `max_discovery_resolution` (10), the worker subdivides into child cells (`h3.cell_to_children`) and merges results.
-- **Deduplication & Exclusions**: Candidates are deduplicated by `external_place_id`. Residential properties, corporate offices, barbers, clinics, and unrelated businesses are excluded via provider `excludedTypes` and keyword checks.
-- **Licensing Compliance**: `upsert_place_record` checks `candidate.persistence_allowed` before persisting or classifying any provider content.
+1. Marks `GeolocationIndex` as `processing`.
+2. Calls `search_fn(h3_center_lat, h3_center_lon, h3_center_radius, 20)` (Google Places Nearby Search or mock) with residential/office/barber exclusions.
+3. For each new or content-changed place (when provider licensing allows persistence), runs OpenAI structured classification (`classify_fn`) using the place details and reviews to populate `description` and the 12 vibe scores on `Place`.
+4. Upserts the `Place` row into PostgreSQL.
+5. Updates `GeolocationIndex` to `completed` (with `last_ingested_at`) or `failed`, and updates Redis job progress.

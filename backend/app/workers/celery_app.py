@@ -21,8 +21,4 @@ celery_app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
-    task_routes={
-        "app.workers.tasks.discover_h3_cell_task": {"queue": "discovery"},
-        "app.workers.tasks.classify_place_task": {"queue": "classification"},
-    },
 )
