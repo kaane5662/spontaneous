@@ -1,0 +1,151 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: spontaneous-postgres-dev
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-spontaneous}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-spontaneous}
+      POSTGRES_DB: ${POSTGRES_DB:-spontaneous}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-spontaneous} -d ${POSTGRES_DB:-spontaneous}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: spontaneous-redis-dev
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_dev_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.dev
+    container_name: spontaneous-backend-dev
+    env_file:
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SETTINGS_PATH: /app/settings.json
+      WATCHFILES_FORCE_POLLING: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - /app/.venv
+      - ./settings.json:/app/settings.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app/app"
+
+  celery_discovery:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.dev
+    container_name: spontaneous-celery-discovery-dev
+    env_file:
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SETTINGS_PATH: /app/settings.json
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./backend:/app
+      - /app/.venv
+      - ./settings.json:/app/settings.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      watchfiles --filter python "celery -A app.workers.celery_app worker -Q discovery --concurrency=5 --loglevel=info" /app/app
+
+  celery_classification:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.dev
+    container_name: spontaneous-celery-classification-dev
+    env_file:
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-spontaneous}:${POSTGRES_PASSWORD:-spontaneous}@postgres:5432/${POSTGRES_DB:-spontaneous}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SETTINGS_PATH: /app/settings.json
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./backend:/app
+      - /app/.venv
+      - ./settings.json:/app/settings.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      watchfiles --filter python "celery -A app.workers.celery_app worker -Q classification --concurrency=5 --loglevel=info" /app/app
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.dev
+    container_name: spontaneous-frontend-dev
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      NEXT_PUBLIC_WS_URL: ws://localhost:8000
+      SETTINGS_PATH: /app/settings.json
+      WATCHPACK_POLLING: "true"
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+      - ./settings.json:/app/settings.json:ro
+    depends_on:
+      - backend
+
+volumes:
+  postgres_dev_data:
+  redis_dev_data:

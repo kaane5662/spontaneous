@@ -1,0 +1,23 @@
+{
+  "h3_resolution": 8,
+  "max_discovery_resolution": 10,
+  "neighboring_cell_depth": 1,
+  "geographic_cache_expiration_hours": 8,
+  "concurrent_provider_requests": 5,
+  "concurrent_ai_requests": 5,
+  "openai_model": "gpt-4o-mini",
+  "pagination": 10,
+  "polling_interval_seconds": 2,
+  "presence_expiration_seconds": 90,
+  "design_tokens": {
+    "theme": "dark",
+    "colors": {
+      "primary": "#FF3EA5",
+      "secondary": "#FFD1E8",
+      "surface": "#2B2B33",
+      "muted": "#6F7280",
+      "text": "#FFFFFF",
+      "background": "#18181D"
+    }
+  }
+}
